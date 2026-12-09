@@ -9,12 +9,58 @@ on:
 permissions: {}
 
 jobs:
-  dispatch:
+  authorize:
     if: >-
-      (github.event_name == 'issues' && github.event.issue.number == 1
-       && github.event.label.name == 'ready-to-code' && github.actor == 'tarun-etikala')
-      || (github.event_name == 'pull_request' && github.event.pull_request.head.repo.id == github.repository_id
-       && github.event.pull_request.head.ref == 'docs/repeat-1' && github.event.pull_request.draft)
+      (github.event_name == 'issues' && github.event.label.name == 'ready-to-code'
+       && github.event.issue.state == 'open')
+      || (github.event_name == 'pull_request' && github.event.pull_request.draft
+       && github.event.pull_request.head.repo.id == github.event.repository.id
+       && github.event.pull_request.base.ref == github.event.repository.default_branch
+       && startsWith(github.event.pull_request.head.ref, 'fullsend/issue-')
+       && github.event.pull_request.user.login == 'fullsend-ai-coder[bot]'
+       && github.actor == 'fullsend-ai-coder[bot]')
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      actions: write
+    steps:
+      - name: Require repository write permission for the labeler
+        if: github.event_name == 'issues'
+        env:
+          GH_TOKEN: ${{ github.token }}
+          LABELER: ${{ github.event.sender.login }}
+        run: |
+          permission=$(gh api "repos/$GITHUB_REPOSITORY/collaborators/$LABELER/permission" --jq .permission)
+          case "$permission" in
+            admin|maintain|write) ;;
+            *) echo "Labeler lacks repository write permission"; exit 1 ;;
+          esac
+
+      - name: Run the OCC adapter from the default branch
+        env:
+          GH_TOKEN: ${{ github.token }}
+          ROLE: ${{ github.event_name == 'issues' && 'code' || 'review' }}
+          ITEM: ${{ github.event.issue.number || github.event.pull_request.number }}
+        run: |
+          set -euo pipefail
+          parent="$GITHUB_RUN_ID-$GITHUB_RUN_ATTEMPT"
+          gh api -X POST "repos/$GITHUB_REPOSITORY/actions/workflows/execute.yml/dispatches" \
+            -f ref=main -f "inputs[role]=$ROLE" -f "inputs[item]=$ITEM" \
+            -f "inputs[parent]=$GITHUB_RUN_ID" -f "inputs[request]=$parent"
+          for attempt in {1..30}; do
+            run=$(gh run list -R "$GITHUB_REPOSITORY" -w execute.yml --event workflow_dispatch \
+              --branch main -L 50 --json displayTitle,databaseId | jq -r --arg name "OCC $parent" '.[] | select(.displayTitle==$name) | .databaseId' | head -1)
+            [[ -z "$run" ]] || break
+            sleep 3
+          done
+          test -n "$run"
+          gh run watch "$run" -R "$GITHUB_REPOSITORY" --exit-status --interval 15
+
+  dispatch:
+    needs: authorize
+    concurrency:
+      group: fullsend-${{ github.event_name }}-${{ github.event.issue.number || github.event.pull_request.number }}
+      cancel-in-progress: false
     permissions:
       actions: write
       id-token: write
@@ -28,4 +74,4 @@ jobs:
       mint_url: https://mint.fullsend.sh
       gcp_region: us-central1
       project_number: ${{ vars.FULLSEND_PROJECT_NUMBER }}
-      runner_image: ${{ github.event_name == 'issues' && 'oce-repeat-773452-code' || 'oce-repeat-773452-review' }}
+      runner_image: ubuntu-24.04

@@ -1,0 +1,10 @@
+#!/usr/bin/env bash
+set -euo pipefail
+dest="$RUNNER_TEMP/fullsend-occ"
+if [[ ! -x "$dest" ]]; then
+  asset="$RUNNER_TEMP/fullsend-occ-linux.gz"
+  curl -fsSL --retry 3 https://github.com/tarun-e/oce-fullsend-repeat-773452/releases/download/occ-runtime-poc-v1/fullsend-linux-amd64.gz -o "$asset"
+  printf '%s  %s\n' d46d1ed50583c4b2cfa9e8c557c6e4c65f48076b81290266b76238763693cdf7 "$asset" | sha256sum --check --status
+  gzip -dc "$asset" > "$dest"
+  chmod 700 "$dest"
+fi

@@ -1,2 +1,0 @@
-#!/bin/sh
-exec "$GITHUB_WORKSPACE/.fullsend/integration/publish-occ"

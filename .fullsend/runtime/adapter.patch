@@ -1,0 +1,427 @@
+diff --git a/internal/cli/run.go b/internal/cli/run.go
+index a9726e600..3fc1e0c4f 100644
+--- a/internal/cli/run.go
++++ b/internal/cli/run.go
+@@ -52,6 +52,7 @@ import (
+ 	"github.com/fullsend-ai/fullsend/internal/repos"
+ 	"github.com/fullsend-ai/fullsend/internal/resolve"
+ 	agentruntime "github.com/fullsend-ai/fullsend/internal/runtime"
++	"github.com/fullsend-ai/fullsend/internal/runtime/occ"
+ 	"github.com/fullsend-ai/fullsend/internal/sandbox"
+ 	"github.com/fullsend-ai/fullsend/internal/scaffold"
+ 	"github.com/fullsend-ai/fullsend/internal/security"
+@@ -485,6 +486,13 @@ func newRunCmd() *cobra.Command {
+ 		Long:  "Execute an agent by name: read its harness YAML, set up the sandbox, and run the agent.",
+ 		Args:  cobra.ExactArgs(1),
+ 		RunE: func(cmd *cobra.Command, args []string) error {
++			requestedRuntime := strings.TrimSpace(oFlags.runtime)
++			if requestedRuntime == "" {
++				requestedRuntime = strings.TrimSpace(os.Getenv(envRuntime))
++			}
++			if requestedRuntime != occ.Name && !cmd.Flags().Changed("target-repo") {
++				return fmt.Errorf("required flag(s) %q not set", "target-repo")
++			}
+ 			agentName := args[0]
+ 			printer := ui.New(os.Stdout)
+ 			return runAgent(cmd.Context(), agentName, fullsendDir, outputBase, targetRepo, fullsendBinary, envFiles, noPostScript, debugFilter, forgeFlag, eventFile, rFlags, sOpts, printer, keepSandbox, oFlags)
+@@ -510,10 +518,9 @@ func newRunCmd() *cobra.Command {
+ 	cmd.Flags().IntVar(&sOpts.statusNum, "status-number", 0, "issue/PR number for status comments")
+ 	cmd.Flags().IntVar(&sOpts.statusComment, "status-comment-id", 0, "ID of the triggering comment, for comment-scoped reactions on slash-command runs (optional)")
+ 	cmd.Flags().StringVar(&sOpts.mintURL, "mint-url", "", "mint service URL for agent and status tokens (default: layered mint_url from --fullsend-dir, then $FULLSEND_MINT_URL)")
+-	cmd.Flags().StringVar(&oFlags.runtime, "runtime", "", "override the agent runtime from config.yaml for this run (claude, pi, codex, opencode, dummy or dummy-playback; also $FULLSEND_RUNTIME)")
++	cmd.Flags().StringVar(&oFlags.runtime, "runtime", "", "override the agent runtime from config.yaml for this run (claude, pi, codex, opencode, dummy, dummy-playback or occ; also $FULLSEND_RUNTIME)")
+ 	cmd.Flags().StringVar(&oFlags.model, "model", "", "override the harness/agent model for this run (alias such as opus/sonnet/haiku, a model id, or provider/id on pi, codex, and opencode — codex takes OpenAI ids and gateway/<model> only; also $FULLSEND_MODEL)")
+ 	cmd.Flags().StringVar(&oFlags.effort, "effort", "", "override the harness effort level for this run (low, medium, high, xhigh, max; also $FULLSEND_EFFORT)")
+-	_ = cmd.MarkFlagRequired("target-repo")
+ 
+ 	return cmd
+ }
+@@ -1004,6 +1011,23 @@ func runAgent(ctx context.Context, agentName, fullsendDir, outputBase, targetRep
+ 		setFlagEnv(k, v)
+ 	}
+ 
++	// Resolve the per-run overrides (flag > env) and the runtime early so
++	// both appear in the plan block. The full backend is used later (step
++	// 5b) for sandbox setup. Overrides are resolved once, here; runtimes
++	// never read FULLSEND_* themselves (#6526).
++	overrides, err := resolveRunOverrides(oFlags, os.Getenv, "")
++	if err != nil {
++		printer.StepFail(err.Error())
++		return err
++	}
++	if overrides.runtime == occ.Name {
++		if overrides.model != "" || overrides.effort != "" || len(overrides.fallbackModels) != 0 {
++			return fmt.Errorf("OCC model, effort and fallback settings belong to the deployed Agent revision")
++		}
++		setFlagEnv("FULLSEND_FORGE", forgePlatform)
++		return runOCC(ctx, h, runDir, runSkillDirs, noPostScript, printer)
++	}
++
+ 	// Mint the runtime-stage token before env expansion so provider
+ 	// credentials and host_files with expand:true capture the sandbox
+ 	// privilege level (ADR 0073). Pre-script remints a different level
+@@ -1093,15 +1117,6 @@ func runAgent(ctx context.Context, agentName, fullsendDir, outputBase, targetRep
+ 		defer mintCleanup()
+ 	}
+ 
+-	// Resolve the per-run overrides (flag > env) and the runtime early so
+-	// both appear in the plan block. The full backend is used later (step
+-	// 5b) for sandbox setup. Overrides are resolved once, here; runtimes
+-	// never read FULLSEND_* themselves (#6526).
+-	overrides, err := resolveRunOverrides(oFlags, os.Getenv, "")
+-	if err != nil {
+-		printer.StepFail(err.Error())
+-		return err
+-	}
+ 	// The config file is loaded once here and serves runtime selection, the
+ 	// runtime-scoped model gate and the agents: settings application below.
+ 	runCfg, runCfgErr := loadRunConfig(orgConfigPath)
+diff --git a/internal/cli/run_occ.go b/internal/cli/run_occ.go
+new file mode 100644
+index 000000000..eb7c91347
+--- /dev/null
++++ b/internal/cli/run_occ.go
+@@ -0,0 +1,137 @@
++package cli
++
++import (
++	"context"
++	"encoding/json"
++	"fmt"
++	"os"
++	"os/exec"
++	"path/filepath"
++	"strings"
++	"time"
++
++	"github.com/fullsend-ai/fullsend/internal/harness"
++	"github.com/fullsend-ai/fullsend/internal/runtime/occ"
++	"github.com/fullsend-ai/fullsend/internal/ui"
++)
++
++func runOCC(ctx context.Context, h *harness.Harness, runDir string, skillDirs []string, noPostScript bool, printer *ui.Printer) error {
++	if h.ValidationLoop == nil || h.ValidationLoop.Schema == "" || h.ValidationLoop.Script == "" {
++		return fmt.Errorf("OCC requires a validation script and output schema")
++	}
++	if !noPostScript && h.PostScript == "" {
++		return fmt.Errorf("OCC requires a post-script or --no-post-script")
++	}
++	keyFile := os.Getenv("FULLSEND_OCC_KEY_FILE")
++	keyBytes, err := readOCCInput(keyFile)
++	if err != nil {
++		return fmt.Errorf("read OCC key file: %w", err)
++	}
++	var key struct{ Data struct{ Key string } }
++	if err := json.Unmarshal(keyBytes, &key); err != nil {
++		return fmt.Errorf("invalid OCC service key file")
++	}
++	client, err := occ.New(nil, occ.Config{
++		URL: os.Getenv("FULLSEND_OCC_URL"), Namespace: os.Getenv("FULLSEND_OCC_NAMESPACE"),
++		Agent: os.Getenv("FULLSEND_OCC_AGENT"), Revision: os.Getenv("FULLSEND_OCC_REVISION"), Key: key.Data.Key,
++	})
++	if err != nil {
++		return err
++	}
++
++	if h.PreScript != "" {
++		pre, err := runPreScript(h, runDir, "", printer)
++		if err != nil {
++			return err
++		}
++		if pre.Skipped {
++			return nil
++		}
++	}
++	prompt, err := occPrompt(h.Agent, os.Getenv("FULLSEND_OCC_TASK_FILE"), skillDirs)
++	if err != nil {
++		return err
++	}
++	iterDir := filepath.Join(runDir, "iteration-1")
++	outputDir := filepath.Join(iterDir, "output")
++	if err := os.MkdirAll(outputDir, 0o700); err != nil {
++		return err
++	}
++
++	printer.StepStart("Run agent through OCC")
++	chatCtx, cancel := context.WithTimeout(ctx, time.Duration(effectiveTimeoutMinutes(h))*time.Minute)
++	receipt, err := client.Run(chatCtx, filepath.Base(runDir), prompt)
++	cancel()
++	if err != nil {
++		return err
++	}
++	data, err := json.MarshalIndent(receipt, "", "  ")
++	if err != nil {
++		return err
++	}
++	if err := os.WriteFile(filepath.Join(outputDir, "occ-receipt.json"), append(data, '\n'), 0o600); err != nil {
++		return err
++	}
++	if err := os.WriteFile(filepath.Join(outputDir, "agent-result.json"), append(receipt.Result, '\n'), 0o600); err != nil {
++		return err
++	}
++	printer.StepDone(fmt.Sprintf("OCC completion %s on %s", receipt.Completion, receipt.Revision))
++
++	runScript := func(label, path string, env []string) error {
++		printer.StepStart(label)
++		cmd := exec.CommandContext(ctx, path)
++		cmd.Dir, cmd.Env = iterDir, env
++		cmd.Stdout, cmd.Stderr = os.Stdout, os.Stderr
++		if err := cmd.Run(); err != nil {
++			return fmt.Errorf("%s: %w", label, err)
++		}
++		printer.StepDone(label)
++		return nil
++	}
++	// The change is in the remote checkout. Validate the structured output
++	// here and leave remote Git verification to an explicit publishing hook.
++	if err := runScript("Validate OCC output", h.ValidationLoop.Script, validationScriptEnv(h, "", runDir)); err != nil {
++		return err
++	}
++	if noPostScript {
++		return nil
++	}
++	return runScript("Run OCC post-script", h.PostScript, postScriptEnv(h, ""))
++}
++
++const occPromptLimit = 512 << 10
++
++func readOCCInput(path string) ([]byte, error) {
++	if !filepath.IsAbs(path) {
++		return nil, fmt.Errorf("expected an absolute file path")
++	}
++	info, err := os.Stat(path)
++	if err != nil {
++		return nil, err
++	}
++	if !info.Mode().IsRegular() || info.Size() > occPromptLimit {
++		return nil, fmt.Errorf("expected a regular file of at most %d bytes", occPromptLimit)
++	}
++	return os.ReadFile(path)
++}
++
++func occPrompt(agentPath, taskPath string, skillDirs []string) (string, error) {
++	var prompt strings.Builder
++	paths := append([]string{agentPath}, skillDirs...)
++	for index, path := range append(paths, taskPath) {
++		if index > 0 && index <= len(skillDirs) {
++			path = filepath.Join(path, "SKILL.md")
++		}
++		content, err := readOCCInput(path)
++		if err != nil {
++			return "", fmt.Errorf("read OCC prompt input: %w", err)
++		}
++		if prompt.Len()+len(content)+2 > occPromptLimit {
++			return "", fmt.Errorf("OCC assembled prompt is too large")
++		}
++		prompt.Write(content)
++		prompt.WriteString("\n\n")
++	}
++	prompt.WriteString("When finished, return one JSON object with commit (the full pushed SHA) and result (the object required by the Fullsend output schema).")
++	return prompt.String(), nil
++}
+diff --git a/internal/cli/run_overrides.go b/internal/cli/run_overrides.go
+index 352f581df..8addd8918 100644
+--- a/internal/cli/run_overrides.go
++++ b/internal/cli/run_overrides.go
+@@ -6,6 +6,7 @@ import (
+ 
+ 	"github.com/fullsend-ai/fullsend/internal/config"
+ 	agentruntime "github.com/fullsend-ai/fullsend/internal/runtime"
++	"github.com/fullsend-ai/fullsend/internal/runtime/occ"
+ )
+ 
+ // Runtime-neutral override environment variables. They are overrides of the
+@@ -127,15 +128,17 @@ func resolveRunOverrides(flags runOverrideFlags, getenv func(string) string, run
+ 	return o, nil
+ }
+ 
+-// validateRuntimeName mirrors the config validation so a flag/env override
+-// cannot select a runtime the config file could not.
++// validateRuntimeName validates explicit run overrides, including OCC remote execution.
+ func validateRuntimeName(name string) error {
++	if name == occ.Name {
++		return nil
++	}
+ 	for _, v := range config.ValidRuntimes() {
+ 		if name == v {
+ 			return nil
+ 		}
+ 	}
+-	return fmt.Errorf("invalid runtime %q: must be one of %s", name, strings.Join(config.ValidRuntimes(), ", "))
++	return fmt.Errorf("invalid runtime %q: must be one of %s", name, strings.Join(append(config.ValidRuntimes(), occ.Name), ", "))
+ }
+ 
+ // resolveBackend returns the runtime backend for the run and a human-readable
+diff --git a/internal/runtime/occ/client.go b/internal/runtime/occ/client.go
+new file mode 100644
+index 000000000..a4082423b
+--- /dev/null
++++ b/internal/runtime/occ/client.go
+@@ -0,0 +1,167 @@
++// Package occ executes one Fullsend iteration through an existing OCC Agent.
++package occ
++
++import (
++	"bytes"
++	"context"
++	"encoding/json"
++	"fmt"
++	"io"
++	"net/http"
++	"net/url"
++	"regexp"
++	"strings"
++	"time"
++)
++
++const Name = "occ"
++const maxReply = 2 << 20
++
++type Config struct {
++	URL, Namespace, Agent, Revision, Key string
++}
++
++type Client struct {
++	http *http.Client
++	cfg  Config
++}
++
++var objectID = regexp.MustCompile(`^(ns|agt|rev)_[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$`)
++var commitID = regexp.MustCompile(`^[0-9a-f]{40}$`)
++
++func New(httpClient *http.Client, cfg Config) (*Client, error) {
++	origin, err := url.Parse(cfg.URL)
++	if err != nil || origin.Scheme != "https" || origin.Hostname() == "" ||
++		(origin.Path != "" && origin.Path != "/") || origin.RawQuery != "" || origin.ForceQuery ||
++		origin.Fragment != "" || origin.User != nil || origin.RawPath != "" {
++		return nil, fmt.Errorf("OCC URL must be an HTTPS origin")
++	}
++	for _, target := range []struct{ prefix, value string }{
++		{"ns_", cfg.Namespace}, {"agt_", cfg.Agent}, {"rev_", cfg.Revision},
++	} {
++		if !strings.HasPrefix(target.value, target.prefix) || !objectID.MatchString(target.value) {
++			return nil, fmt.Errorf("invalid OCC target ID with prefix %s", target.prefix)
++		}
++	}
++	if strings.TrimSpace(cfg.Key) == "" {
++		return nil, fmt.Errorf("OCC service key is empty")
++	}
++	cfg.URL = strings.TrimSuffix(cfg.URL, "/")
++	if httpClient == nil {
++		httpClient = &http.Client{Timeout: 4 * time.Minute}
++	}
++	client := *httpClient
++	client.CheckRedirect = func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }
++	return &Client{http: &client, cfg: cfg}, nil
++}
++
++// Receipt records the completion and the expected active revision checked
++// before and after chat. OCC chat itself does not accept an expected revision.
++type Receipt struct {
++	Run        string          `json:"run"`
++	Agent      string          `json:"agent"`
++	Revision   string          `json:"revision"`
++	Completion string          `json:"completion"`
++	Model      string          `json:"model"`
++	Commit     string          `json:"commit"`
++	Result     json.RawMessage `json:"result"`
++}
++
++func (c *Client) checkRevision(ctx context.Context) error {
++	var current struct {
++		Data struct {
++			ActiveRevisionID string `json:"activeRevisionId"`
++		}
++	}
++	if err := c.request(ctx, http.MethodGet, "/namespaces/"+c.cfg.Namespace+"/agents/"+c.cfg.Agent, nil, &current); err != nil {
++		return err
++	}
++	if current.Data.ActiveRevisionID != c.cfg.Revision {
++		return fmt.Errorf("OCC active revision %q differs from expected %q", current.Data.ActiveRevisionID, c.cfg.Revision)
++	}
++	return nil
++}
++
++// Run sends exactly one synchronous chat request. After a failed or canceled
++// call, callers must reconcile externally visible tool effects before retrying.
++func (c *Client) Run(ctx context.Context, run, prompt string) (Receipt, error) {
++	if strings.TrimSpace(run) == "" || strings.TrimSpace(prompt) == "" {
++		return Receipt{}, fmt.Errorf("OCC run label and prompt are required")
++	}
++	if err := c.checkRevision(ctx); err != nil {
++		return Receipt{}, err
++	}
++	payload := map[string]any{
++		"model":    "openclaw",
++		"user":     run,
++		"stream":   false,
++		"messages": []map[string]string{{"role": "user", "content": prompt}},
++	}
++	var response struct {
++		ID, Model string
++		Choices   []struct {
++			FinishReason string `json:"finish_reason"`
++			Message      struct{ Content string }
++		}
++	}
++	if err := c.request(ctx, http.MethodPost, "/agents/"+c.cfg.Agent+"/chat", payload, &response); err != nil {
++		return Receipt{}, fmt.Errorf("OCC chat outcome may be uncertain, reconcile the work item before retrying: %w", err)
++	}
++	if response.ID == "" || len(response.Choices) != 1 || response.Choices[0].FinishReason != "stop" {
++		return Receipt{}, fmt.Errorf("OCC chat did not complete with one stopped choice")
++	}
++	output := strings.TrimSpace(response.Choices[0].Message.Content)
++	if strings.HasPrefix(output, "```json\n") && strings.HasSuffix(output, "\n```") {
++		output = strings.TrimSuffix(strings.TrimPrefix(output, "```json\n"), "\n```")
++	}
++	var result struct {
++		Commit string
++		Result json.RawMessage
++	}
++	if err := json.Unmarshal([]byte(output), &result); err != nil || !commitID.MatchString(result.Commit) || !bytes.HasPrefix(bytes.TrimSpace(result.Result), []byte("{")) {
++		return Receipt{}, fmt.Errorf("OCC chat must return a commit and result object")
++	}
++	if err := c.checkRevision(ctx); err != nil {
++		return Receipt{}, err
++	}
++
++	return Receipt{Run: run, Agent: c.cfg.Agent, Revision: c.cfg.Revision, Completion: response.ID, Model: response.Model, Commit: result.Commit, Result: result.Result}, nil
++}
++
++func (c *Client) request(ctx context.Context, method, path string, payload any, result any) error {
++	var body io.Reader
++	if payload != nil {
++		data, err := json.Marshal(payload)
++		if err != nil {
++			return err
++		}
++		body = bytes.NewReader(data)
++	}
++	req, err := http.NewRequestWithContext(ctx, method, c.cfg.URL+path, body)
++	if err != nil {
++		return err
++	}
++	req.Header.Set("x-api-key", c.cfg.Key)
++	if payload != nil {
++		req.Header.Set("Content-Type", "application/json")
++	}
++	reply, err := c.http.Do(req)
++	if err != nil {
++		return fmt.Errorf("OCC %s: %w", method, err)
++	}
++	defer reply.Body.Close()
++	if reply.StatusCode != http.StatusOK {
++		return fmt.Errorf("OCC %s returned HTTP %d", method, reply.StatusCode)
++	}
++	data, err := io.ReadAll(io.LimitReader(reply.Body, maxReply+1))
++	if err != nil {
++		return fmt.Errorf("read OCC response: %w", err)
++	}
++	if len(data) > maxReply {
++		return fmt.Errorf("OCC response exceeds %d bytes", maxReply)
++	}
++	if err := json.Unmarshal(data, result); err != nil {
++		return fmt.Errorf("invalid JSON in OCC response")
++	}
++	return nil
++}

@@ -17,4 +17,3 @@ validation_loop:
   # timeout from a schema failure, so a second iteration replays a killed
   # review from scratch. Restore 2 with `feedback_mode: append` then.
   max_iterations: 1
-post_script: scripts/publish-occ

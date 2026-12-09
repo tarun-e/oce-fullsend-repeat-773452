@@ -21,4 +21,3 @@ validation_loop:
   schema: schemas/code-result.schema.json
   max_iterations: 1
   feedback_mode: append
-post_script: scripts/publish-occ

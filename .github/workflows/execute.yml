@@ -1,0 +1,59 @@
+name: Execute OCC role
+run-name: OCC ${{ inputs.request }}
+on:
+  workflow_dispatch:
+    inputs:
+      role:
+        required: true
+        type: choice
+        options: [code, review]
+      item:
+        required: true
+        type: string
+      parent:
+        required: true
+        type: string
+      request:
+        required: true
+        type: string
+
+permissions:
+  actions: read
+  contents: read
+  issues: read
+  pull-requests: read
+
+jobs:
+  execute:
+    if: github.ref == 'refs/heads/main'
+    runs-on: ubuntu-24.04
+    environment: occ-${{ inputs.role }}
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+        with:
+          persist-credentials: false
+      - name: Install pinned Fullsend CLI and validation tools
+        run: |
+          .fullsend/runtime/install
+          python3 -m venv "$RUNNER_TEMP/venv"
+          "$RUNNER_TEMP/venv/bin/pip" install --quiet jsonschema==4.25.1
+          echo "$RUNNER_TEMP/venv/bin" >> "$GITHUB_PATH"
+      - name: Execute pinned agent revision
+        env:
+          GH_TOKEN: ${{ github.token }}
+          ROLE: ${{ inputs.role }}
+          ITEM: ${{ inputs.item }}
+          PARENT_RUN: ${{ inputs.parent }}
+          OCC_KEY_JSON: ${{ secrets.OCC_KEY_JSON }}
+          FULLSEND_OCC_URL: ${{ vars.OCC_URL }}
+          FULLSEND_OCC_NAMESPACE: ${{ vars.OCC_NAMESPACE }}
+          FULLSEND_OCC_AGENT: ${{ vars.OCC_AGENT }}
+          FULLSEND_OCC_REVISION: ${{ vars.OCC_REVISION }}
+        run: .fullsend/integration/execute-role
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        with:
+          name: role-receipt
+          path: ${{ runner.temp }}/role-receipt.json
+          if-no-files-found: error
+          retention-days: 2
