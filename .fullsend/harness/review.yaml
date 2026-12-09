@@ -1,0 +1,20 @@
+---
+agent: agents/review.md
+role: review
+image: ghcr.io/fullsend-ai/fullsend-code@sha256:0548bcd89b448bfa00ccaba9e63700791b22d2e57b9f86da9bb310ee9e8087ef
+model: opus
+skills:
+  - skills/pr-review
+  - skills/code-review
+  - skills/docs-review
+  - skills/pr-risk-assessment
+  - skills/finding-ids
+validation_loop:
+  script: scripts/validate-occ
+  preflight_check: 'python3 -c "import jsonschema"'
+  schema: schemas/review-result.schema.json
+  # Interim, pending fullsend-ai/fullsend#7042: the runner cannot tell a
+  # timeout from a schema failure, so a second iteration replays a killed
+  # review from scratch. Restore 2 with `feedback_mode: append` then.
+  max_iterations: 1
+post_script: scripts/publish-occ

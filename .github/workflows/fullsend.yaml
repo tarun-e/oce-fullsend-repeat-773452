@@ -1,0 +1,31 @@
+name: fullsend
+
+on:
+  issues:
+    types: [labeled]
+  pull_request:
+    types: [opened]
+
+permissions: {}
+
+jobs:
+  dispatch:
+    if: >-
+      (github.event_name == 'issues' && github.event.issue.number == 1
+       && github.event.label.name == 'ready-to-code' && github.actor == 'tarun-etikala')
+      || (github.event_name == 'pull_request' && github.event.pull_request.head.repo.id == github.repository_id
+       && github.event.pull_request.head.ref == 'docs/repeat-1' && github.event.pull_request.draft)
+    permissions:
+      actions: write
+      id-token: write
+      contents: write
+      issues: write
+      packages: read
+      pull-requests: write
+    uses: fullsend-ai/fullsend/.github/workflows/reusable-dispatch.yml@3955a09aa3e00747890b5c8857be4cdd4fdf0f4c
+    with:
+      event_action: ${{ github.event.action }}
+      mint_url: https://mint.fullsend.sh
+      gcp_region: us-central1
+      project_number: ${{ vars.FULLSEND_PROJECT_NUMBER }}
+      runner_image: ${{ github.event_name == 'issues' && 'oce-repeat-773452-code' || 'oce-repeat-773452-review' }}

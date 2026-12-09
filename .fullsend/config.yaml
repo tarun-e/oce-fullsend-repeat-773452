@@ -1,0 +1,7 @@
+agents:
+  - name: code
+    enabled: true
+    source: harness/code.yaml
+  - name: review
+    enabled: true
+    source: harness/review.yaml

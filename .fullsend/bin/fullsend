@@ -1,0 +1,6 @@
+#!/usr/bin/env bash
+set -euo pipefail
+if [[ "${1:-}" == run && ( "${2:-}" == code || "${2:-}" == review ) ]]; then
+  exec "$GITHUB_WORKSPACE/.fullsend/integration/occ-job" "$@"
+fi
+exec /opt/fullsend/bin/fullsend-occ "$@"

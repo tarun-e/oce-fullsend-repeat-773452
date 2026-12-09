@@ -1,0 +1,6 @@
+#!/usr/bin/env python3
+import json, os
+from pathlib import Path
+import jsonschema
+jsonschema.validate(json.loads(Path('output/agent-result.json').read_text()),json.loads(Path(os.environ['FULLSEND_OUTPUT_SCHEMA']).read_text()))
+print('Validated Fullsend role output')

@@ -1,0 +1,24 @@
+---
+# harness/code.yaml — code agent with pre/post script pipeline.
+#
+# Flow: pre_script → sandbox (agent) → post_script
+#   pre_script  : validates inputs on the runner BEFORE sandbox creation
+#   agent       : reads the issue, implements, tests, scans, commits locally
+#   post_script : secret scan, pre-commit, push branch, create PR/MR, assign human
+#
+# The agent NEVER pushes or creates PRs/MRs as the sandbox policy does not allow
+# it.
+agent: agents/code.md
+role: coder
+image: ghcr.io/fullsend-ai/fullsend-code@sha256:0548bcd89b448bfa00ccaba9e63700791b22d2e57b9f86da9bb310ee9e8087ef
+model: opus
+skills:
+  - skills/code-implementation
+  - skills/github-forge
+validation_loop:
+  script: scripts/validate-occ
+  preflight_check: 'python3 -c "import jsonschema"'
+  schema: schemas/code-result.schema.json
+  max_iterations: 1
+  feedback_mode: append
+post_script: scripts/publish-occ
