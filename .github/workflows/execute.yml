@@ -24,10 +24,49 @@ permissions:
   pull-requests: read
 
 jobs:
-  execute:
+  prepare:
     if: github.ref == 'refs/heads/main'
     runs-on: ubuntu-24.04
-    environment: occ-${{ inputs.role }}
+    permissions:
+      pull-requests: read
+      statuses: read
+    outputs:
+      environment: ${{ steps.select.outputs.environment }}
+    steps:
+      - id: select
+        env:
+          GH_TOKEN: ${{ github.token }}
+          ROLE: ${{ inputs.role }}
+          ITEM: ${{ inputs.item }}
+          SELECTED: ${{ vars.FRESH_SANDBOX_ISSUES }}
+        run: |
+          set -euo pipefail
+          [[ "$ITEM" =~ ^[1-9][0-9]*$ ]]
+          issue=$ITEM
+          if [[ "$ROLE" == review ]]; then
+            branch=$(gh api "repos/$GITHUB_REPOSITORY/pulls/$ITEM" --jq .head.ref)
+            issue=${branch#fullsend/issue-}
+          fi
+          if [[ ",$SELECTED," != *",$issue,"* || ! "$issue" =~ ^[1-9][0-9]*$ ]]; then
+            echo "environment=occ-$ROLE" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+          env_name="occ-job-$GITHUB_RUN_ID-$GITHUB_RUN_ATTEMPT"
+          echo "environment=$env_name" >> "$GITHUB_OUTPUT"
+          for attempt in {1..120}; do
+            if gh api "repos/$GITHUB_REPOSITORY/commits/$GITHUB_SHA/statuses?per_page=100" |
+              jq -e --arg name "$env_name" 'any(.[]; .context==$name and .state=="success")' >/dev/null; then
+              exit 0
+            fi
+            sleep 10
+          done
+          exit 1
+
+  execute:
+    needs: prepare
+    if: github.ref == 'refs/heads/main'
+    runs-on: ubuntu-24.04
+    environment: ${{ needs.prepare.outputs.environment }}
     timeout-minutes: 30
     steps:
       - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
