@@ -1,0 +1,1 @@
+A disposable PR review workspace should be removed once the review is complete because it is temporary by design; cleanup frees resources and prevents stale files or state from being mistaken for active work.
