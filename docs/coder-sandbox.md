@@ -1,0 +1,1 @@
+Each issue coder should start in a fresh workspace so it works from the intended repository state without inheriting another task’s uncommitted files, branch, or environment. This isolation keeps changes scoped to the issue and makes verification and commits reproducible.
